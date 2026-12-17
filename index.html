@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>FAP Ranger</title>
+<style>
+:root{--bg:#14181b;--panel:#1e2429;--line:#333c43;--ink:#f1f3f2;--dim:#a3aeb5;--accent:#c9d3d8;--state:#56626a;--on:#fff}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--ink);font:17px/1.45 -apple-system,"Segoe UI",Roboto,sans-serif;padding:env(safe-area-inset-top) 16px calc(24px + env(safe-area-inset-bottom));max-width:560px;margin:auto}
+header{display:flex;justify-content:space-between;align-items:center;padding:14px 0}
+h1{font-size:18px}h2{font-size:17px;margin-bottom:8px}
+#link{font-size:14px;color:var(--dim)}
+#status{background:var(--state);color:var(--on);border-radius:14px;padding:24px 20px;min-height:190px;display:flex;flex-direction:column;justify-content:center}
+#status[data-s=regen]{--state:#f08a1c;--on:#1b0f00}
+#status[data-s=done]{--state:#1f8a54}
+#status[data-s=stopped]{--state:#b93a32}
+#status[data-s=ended]{--state:#d9c04a;--on:#1d1900}
+#status[data-s=lost]{--state:#b93a32}
+#big{font-size:34px;line-height:1.1;font-weight:750;text-wrap:balance}
+#sub{margin-top:10px}
+.load{margin:22px 0}
+.load div:first-child{display:flex;justify-content:space-between;align-items:baseline}
+#pct{font-size:30px;font-weight:700;font-variant-numeric:tabular-nums}
+.bar{height:14px;background:var(--panel);border-radius:7px;overflow:hidden;margin-top:6px}
+.bar i{display:block;height:100%;width:0;background:var(--accent)}
+dl{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+dl div{background:var(--panel);padding:10px 14px}
+dt{font-size:14px;color:var(--dim)}dd{font-size:21px;font-weight:650;font-variant-numeric:tabular-nums}
+section{border-top:1px solid var(--line);margin-top:24px;padding-top:18px}
+button{font:inherit;font-weight:650;min-height:50px;width:100%;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:10px 14px;margin-top:10px}
+button.main{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:disabled{opacity:.45}
+button:focus-visible{outline:3px solid #7cc4ff;outline-offset:2px}
+p.n{color:var(--dim);font-size:15px;margin-top:8px}
+ul{padding-left:20px;margin-top:6px}
+#demo{background:#7cc4ff;color:#06202f;padding:8px 12px;border-radius:8px;margin-bottom:12px;font-weight:650}
+textarea{width:100%;height:140px;margin-top:10px;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;font:13px/1.4 monospace}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header><h1>FAP Ranger</h1><span id="link">Non collegato</span></header>
+<div id="demo" hidden>Dimostrazione: dati finti, non della tua auto</div>
+<main>
+<div id="status" data-s="none" role="status" aria-live="assertive"><div id="big">Collega lo scanner</div><div id="sub">Inserisci lo scanner e accendi il quadro.</div></div>
+<button id="connect" class="main">Collega</button>
+<div class="load"><div><span>Carico del filtro</span><span id="pct">–</span></div><div class="bar"><i id="fill"></i></div><p class="n" id="avg"></p></div>
+<dl>
+<div><dt>Temperatura scarico</dt><dd id="temp">–</dd></div><div><dt>Liquido motore</dt><dd id="ect">–</dd></div>
+<div><dt>Giri motore</dt><dd id="rpm">–</dd></div><div><dt>Pressione filtro</dt><dd id="dp">–</dd></div>
+</dl>
+<section><h2>Spia motore</h2>
+<div id="codes"><p class="n">Errori non ancora letti.</p></div>
+<button id="read" disabled>Leggi errori</button>
+<button id="clear" disabled>Spegni la spia</button>
+<p class="n" id="why">Si sblocca dopo una rigenerazione terminata, a motore spento e quadro acceso.</p>
+</section>
+<section><h2>Ultime rigenerazioni</h2><div id="hist"></div></section>
+<section><h2>Verifica</h2>
+<button id="report">Mostra rapporto tecnico</button><textarea id="rep" readonly hidden aria-label="Rapporto tecnico"></textarea>
+<button id="demoBtn">Guarda una dimostrazione</button>
+<p class="n">Tieni lo schermo acceso e questa pagina aperta, altrimenti l'avviso non suona. Fissa il telefono e non usarlo mentre guidi.</p></section>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+/* ---------- decodifica ---------- */
+function payload(raw,head){
+  const L=raw.toUpperCase().split(/[\r\n]+/).map(x=>x.replace(/[\s>]/g,"")).filter(Boolean);
+  let hex;
+  if(L.some(x=>/^[0-9A-F]:/.test(x))){
+    const len=L.find(x=>/^[0-9A-F]{3}$/.test(x));
+    hex=L.filter(x=>/^[0-9A-F]:/.test(x)).map(x=>x.slice(2)).join("");
+    if(!len||hex.length<parseInt(len,16)*2)return null;
+    hex=hex.slice(0,parseInt(len,16)*2);
+  }else hex=L.find(x=>x.startsWith(head)&&/^[0-9A-F]+$/.test(x));
+  if(!hex||!hex.startsWith(head)||hex.length%2)return null;
+  return hex.slice(head.length).match(/../g)?.map(h=>parseInt(h,16))||[];
+}
+const u16=(b,i)=>b[i]*256+b[i+1];
+const DEC={
+  "8B":b=>b.length<7?null:{flag:b[0]&1?!!(b[1]&1):null,trig:b[0]&16?b[2]*100/255:null,avgT:b[0]&32?u16(b,3):null,avgD:b[0]&64?u16(b,5):null},
+  "7C":b=>temps(b),"78":b=>temps(b),
+  "7A":b=>{if(b.length<3||!(b[0]&1))return null;let v=u16(b,1);if(v>32767)v-=65536;return{dp:v/100}},
+  "0C":b=>b.length<2?null:{rpm:u16(b,0)/4},
+  "05":b=>b.length<1?null:{ect:b[0]-40},
+  // codici Ford non ufficiali: solo stima a video, mai usati per dire "puoi spegnere"
+  "057B":b=>b.length<2||u16(b,0)>3000?null:{est:u16(b,0)/10},
+  "0579":b=>{if(b.length<2)return null;const v=u16(b,0),p=v>250?v/100:v;return p>300?null:{est:p}}
+};
+DEC["F48B"]=DEC["8B"];
+const EXTRA=["057B","0579","F48B","F47A","F47C","042C","FD84","FD89","FD8A","03F5"];
+function temps(b){if(b.length<9)return null;const t=[];for(let i=0;i<4;i++)if(b[0]>>i&1)t.push(u16(b,1+i*2)/10-40);
+  const ok=t.filter(x=>x>-40&&x<1200);return ok.length?{temp:Math.max(...ok)}:null}
+function dtcs(b){const o=[];for(let i=1;i+1<b.length&&o.length<b[0];i+=2){if(!b[i]&&!b[i+1])continue;
+  o.push("PCBU"[b[i]>>6]+(b[i]>>4&3)+(b[i]&15).toString(16).toUpperCase()+b[i+1].toString(16).padStart(2,"0").toUpperCase())}return o}
+/* ---------- riconoscimento rigenerazione ---------- */
+class Tracker{
+  constructor(){this.state="idle";this.on=0;this.offAt=null;this.run=null}
+  feed(s){
+    const ecu=s.flag!=null;
+    // un campione senza il dato della centralina non puo' chiudere una rigenerazione vista dalla centralina
+    if(this.state==="regen"&&this.run.src==="ecu"&&!ecu&&s.rpm!==0)return null;
+    const hot=s.temp==null?null:this.state==="regen"?s.temp>=350:s.temp>=450;
+    const act=ecu?s.flag:hot;
+    if(this.state==="regen"){
+      if(s.trig!=null)this.run.trig=s.trig;
+      if(s.rpm===0)return this.end(s,"stopped");
+      if(act==null)return null;
+      if(act){this.offAt=null;return null}
+      this.offAt??=s.t;
+      if(s.t-this.offAt<(ecu?15e3:60e3))return null;
+      if(!ecu||this.run.trig==null)return this.end(s,"ended");
+      return this.end(s,this.run.trig<=30&&(this.run.from==null||this.run.trig<this.run.from)?"done":"stopped");
+    }
+    if(act&&s.rpm!==0){if(++this.on>=3){this.state="regen";this.on=0;this.offAt=null;this.run={t0:s.t,from:s.trig??null,trig:s.trig??null,src:ecu?"ecu":"temp"};return"start"}}
+    else if(act!=null)this.on=0;
+    return null;
+  }
+  end(s,st){this.state=st;this.run.t1=s.t;this.run.result=st;return st}
+}
+/* ---------- collegamento ---------- */
+const SV=["fff0","ffe0","18f0","ffb0"].map(x=>"0000"+x+"-0000-1000-8000-00805f9b34fb").concat("e7810a71-73ae-499d-8c15-faa9aef0c3f2","49535343-fe7d-4ae5-8fa9-9fafd205e455");
+let link=null,log=[],chain=Promise.resolve();
+const note=(c,r)=>{log.push(new Date().toLocaleTimeString("it-IT")+" "+c+" > "+r.replace(/[\r\n]+/g," | ").trim());if(log.length>400)log.splice(60,log.length-400)};
+class Ble{
+  constructor(){this.buf="";this.wait=null}
+  async open(lost){
+    this.dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:SV});
+    this.dev.addEventListener("gattserverdisconnected",()=>{this.fail("scollegato");lost(this)});
+    const g=await this.dev.gatt.connect();
+    for(const id of SV){
+      let cs;try{cs=await(await g.getPrimaryService(id)).getCharacteristics()}catch{continue}
+      const ns=cs.filter(c=>c.properties.notify||c.properties.indicate),ws=cs.filter(c=>c.properties.write||c.properties.writeWithoutResponse);
+      for(const n of ns){
+        const h=e=>this.rx(e.target.value);
+        try{await n.startNotifications()}catch{continue}
+        n.addEventListener("characteristicvaluechanged",h);
+        for(const w of ws){this.w=w;try{const r=await this.send("ATI",3000);if(/ELM|OBD|STN|V\d/i.test(r)){note("servizio",id);return}}catch{}}
+        n.removeEventListener("characteristicvaluechanged",h);
+      }
+    }
+    this.close();throw new Error("Questo dispositivo non risponde come uno scanner OBD2 BLE. Controlla di aver scelto quello giusto.");
+  }
+  rx(v){this.buf+=new TextDecoder().decode(v);if(this.buf.includes(">")&&this.wait){const w=this.wait;this.wait=null;clearTimeout(w.k);w.ok(this.buf);this.buf=""}}
+  fail(m){if(this.wait){const w=this.wait;this.wait=null;clearTimeout(w.k);w.no(new Error(m))}}
+  send(c,ms=6000){return new Promise((ok,no)=>{this.buf="";this.wait={ok,no,k:setTimeout(()=>this.fail("nessuna risposta"),ms)};
+    const d=new TextEncoder().encode(c+"\r");
+    (this.w.properties.write?(this.w.writeValueWithResponse?this.w.writeValueWithResponse(d):this.w.writeValue(d)):(this.w.writeValueWithoutResponse?this.w.writeValueWithoutResponse(d):this.w.writeValue(d))).catch(e=>this.fail(e.message))})}
+  close(){try{this.dev.gatt.disconnect()}catch{}}
+}
+class Demo{
+  async open(){this.t0=Date.now()}
+  close(){}
+  async send(c){
+    await new Promise(r=>setTimeout(r,25));
+    const s=(Date.now()-this.t0)/1000,reg=s>5&&s<22,tr=s<5?86:s<22?86-(s-5)*4.5:9,x=(n,w=4)=>Math.round(n).toString(16).padStart(w,"0").toUpperCase(),T=n=>x((n+40)*10);
+    const two=h=>{const l=x(h.length/2,3),p=[h.slice(0,12)];for(let i=12;i<h.length;i+=14)p.push(h.slice(i,i+14));return l+"\r"+p.map((q,i)=>i.toString(16)+":"+q).join("\r")+"\r\r>"};
+    const eng=s<45;
+    if(c==="018B")return two("418B73"+(reg?"03":"00")+x(tr*2.55,2)+x(310)+x(240));
+    if(c==="017C")return two("417C03"+T(reg?610:240)+T(reg?590:210)+"00000000");
+    if(c==="010C")return"410C"+x(eng?1900*4:0)+"\r\r>";if(c==="0105")return"41057F\r\r>";
+    if(c==="017A")return two("417A01"+x(reg?420:130)+"00000000");
+    if(c==="03")return"4301"+"2463\r\r>";if(c==="04")return"44\r\r>";
+    return /^AT/.test(c)?"OK\r\r>":"NO DATA\r\r>";
+  }
+}
+const ask=c=>{const l=link;const p=chain.then(async()=>{if(!l||l!==link)throw new Error("scollegato");const r=await l.send(c);note(c,r);return r});chain=p.catch(()=>{});return p};
+/* ---------- interfaccia ---------- */
+let trk=new Tracker(),cur={},good=0,run=false,codes=null,armed=0,demo=false,seen={},mem=[];
+const KEY="fap-ranger";
+try{mem=JSON.parse(localStorage.getItem(KEY))||[]}catch{}
+const hist=()=>demo?demoHist:mem;let demoHist=[];
+const save=()=>{if(!demo)try{localStorage.setItem(KEY,JSON.stringify(mem))}catch{}};
+const NAME={done:"Completata",stopped:"Interrotta o incompleta",ended:"Finita, esito da verificare"};
+let ac;
+function beep(n){try{for(let i=0;i<n;i++){const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=n>3?990:660;g.gain.value=.35;o.connect(g).connect(ac.destination);o.start(ac.currentTime+i*.35);o.stop(ac.currentTime+i*.35+.2)}}catch{}}
+function show(s,b,t){const e=$("status");if(e.dataset.s!==s)e.dataset.s=s;if($("big").textContent!==b)$("big").textContent=b;if($("sub").textContent!==t)$("sub").textContent=t}
+function render(){
+  const r=trk.run,min=r?Math.max(0,Math.round(((r.t1||Date.now())-r.t0)/6e4)):0,stale=run&&Date.now()-good>15e3,f=(v,u,d=0)=>v==null||stale?"–":v.toFixed(d).replace(".",",")+u;
+  if(!run){if(trk.state==="regen")show("lost","Collegamento perso","Stava rigenerando e ora non so se ha finito. Se puoi, non spegnere: ricollega lo scanner.")}
+  else if(stale)show("lost","Nessun dato","La centralina non risponde da più di 15 secondi."+(trk.state==="regen"?" Stava rigenerando: se puoi, non spegnere.":" Controlla che il quadro sia acceso."));
+  else if(trk.state==="regen")show("regen",r.src==="ecu"?"Non spegnere":"Forse sta rigenerando",(r.src==="ecu"?"Rigenerazione in corso":"Lo scarico è molto caldo, ma la centralina non conferma")+" da "+min+" min.");
+  else if(trk.state==="done")show("done","Finita: puoi spegnere","Carico del filtro ora: "+Math.round(r.trig)+"%.");
+  else if(trk.state==="stopped")show("stopped","Non completata",r.trig==null?"La rigenerazione si è interrotta.":"Si è fermata con il filtro al "+Math.round(r.trig)+"%. Di solito riprova nei prossimi viaggi.");
+  else if(trk.state==="ended")show("ended","Sembra finita","Non ho dati sufficienti per confermare che il filtro sia pulito.");
+  else if(cur.flag==null&&cur.temp==null)show("none","Stato non disponibile","La centralina non dice se sta rigenerando. Apri il rapporto tecnico e mandamelo.");
+  else if(cur.flag==null)show("none","Nessun segnale di rigenerazione","La centralina non dà lo stato diretto: uso solo la temperatura, quindi è una stima.");
+  else show("none","Non sta rigenerando","Ti avviso appena parte.");
+  const load=cur.trig??cur.est;$("pct").textContent=(cur.trig==null&&load!=null&&!stale?"circa ":"")+f(load,"%");$("fill").style.width=(stale||load==null?0:Math.min(100,load))+"%";
+  $("avg").textContent=cur.trig==null&&cur.est!=null?"Stima da un codice Ford non ufficiale: da confrontare con FORScan.":cur.avgD?"In media rigenera ogni "+cur.avgD+" km.":"";
+  $("temp").textContent=f(cur.temp," °C");$("ect").textContent=f(cur.ect," °C");$("rpm").textContent=f(cur.rpm,"");$("dp").textContent=f(cur.dp," kPa",1);
+  const last=hist()[0],ok=last&&!last.cleared&&(last.result==="done"||last.result==="ended"&&last.src==="ecu");
+  $("read").disabled=!run;
+  const can=run&&!stale&&ok&&cur.rpm===0&&codes&&codes.length>0;
+  $("clear").disabled=!can;if(!can)armed=0;
+  $("clear").textContent=armed?"Conferma: cancella gli errori":"Spegni la spia";
+  $("why").textContent=!run?"Collega lo scanner per leggere gli errori.":!ok?"Si sblocca dopo che l'app ha visto finire una rigenerazione.":cur.rpm!==0?"Spegni il motore e riaccendi solo il quadro.":!codes?"Prima leggi gli errori.":!codes.length?"Nessun errore da cancellare.":"Verranno cancellati tutti gli errori del motore elencati sopra. Se il guasto c'è ancora, la spia tornerà.";
+}
+function drawHist(){const h=$("hist");h.textContent="";if(!hist().length){const p=document.createElement("p");p.className="n";p.textContent="Ancora nessuna registrata.";h.append(p);return}
+  const u=document.createElement("ul");for(const x of hist().slice(0,10)){const l=document.createElement("li");l.textContent=new Date(x.t0).toLocaleString("it-IT",{dateStyle:"short",timeStyle:"short"})+": "+NAME[x.result]+", "+Math.round((x.t1-x.t0)/6e4)+" min"+(x.trig!=null?", filtro al "+Math.round(x.trig)+"%":"");u.append(l)}h.append(u)}
+async function cycle(me){
+  let n=0,fails=0;
+  while(run&&link===me){
+    const s={t:Date.now()};
+    for(const p of ["8B","F48B","7C","78","0C","05","7A","057B","0579"]){
+      if(!run||link!==me)return;
+      if(p==="78"&&s.temp!=null||p==="F48B"&&(s.flag!=null||s.trig!=null)||p==="057B"&&s.trig!=null||p==="0579"&&(s.trig!=null||s.est!=null))continue;
+      if(n%20&&seen[p]===false)continue;
+      try{const b=payload(await ask((p.length>2?"22":"01")+p),(p.length>2?"62":"41")+p),d=b&&DEC[p](b);if(d){for(const k in d)if(d[k]!=null)s[k]=d[k];seen[p]=true;good=Date.now();fails=0}else if(seen[p]===undefined)seen[p]=false}
+      catch(e){if(++fails>4){drop(me);return}}
+    }
+    if(!run||link!==me)return;
+    cur=s;s.t=Date.now();
+    const ev=trk.feed(s);
+    if(ev==="start")beep(3);else if(ev){hist().unshift({...trk.run});hist().splice(30);save();drawHist();beep(ev==="done"?6:4);codes=null}
+    render();n++;await new Promise(r=>setTimeout(r,700));
+  }
+}
+function drop(me){if(link!==me)return;run=false;link=null;try{me.close()}catch{}cur={};codes=null;$("link").textContent="Non collegato";$("connect").hidden=false;if(trk.state==="regen")beep(4);else show("none","Scanner scollegato","Premi Collega per riprovare.");render()}
+async function start(d){
+  const b=$("connect");b.disabled=$("demoBtn").disabled=true;
+  try{ac=ac||new(window.AudioContext||window.webkitAudioContext)();ac.resume()}catch{}
+  if(link){const o=link;run=false;link=null;try{o.close()}catch{}}
+  if(d!==demo||d){trk=new Tracker();demoHist=[]}
+  demo=d;$("demo").hidden=!d;seen={};cur={};codes=null;chain=Promise.resolve();
+  const l=d?new Demo():new Ble();
+  try{
+    if(!d&&!navigator.bluetooth)throw new Error("Questo browser non può usare il Bluetooth. Su iPhone apri la pagina con l'app Bluefy, su Android con Chrome.");
+    show("none","Mi collego…","Scegli lo scanner dalla lista.");
+    await l.open(drop);link=l;
+    for(const c of ["ATZ","ATE0","ATL0","ATS0","ATH0","ATAT1","ATSP6"])await ask(c);
+    let r=await ask("0100");
+    if(!/41\s*00/.test(r)&&!d){await ask("ATSP0");r=await ask("0100");if(!/41\s*00/.test(r))throw new Error("Lo scanner c'è, ma l'auto non risponde. Accendi il quadro e riprova.")}
+    await ask("ATSH7E0");
+    if(link!==l)throw new Error("Lo scanner si è scollegato. Riprova.");
+    if(!d){show("none","Leggo la centralina…","Pochi secondi.");for(const x of EXTRA)await ask("22"+x).catch(()=>{});if(link!==l)throw new Error("Lo scanner si è scollegato. Riprova.")}
+    run=true;good=Date.now();$("link").textContent=d?"Dimostrazione":"Collegato";b.hidden=true;
+    try{await navigator.wakeLock?.request("screen")}catch{}
+    cycle(l);
+  }catch(e){if(link===l)link=null;l.close();run=false;$("link").textContent="Non collegato";b.hidden=false;show("none","Non riesco a collegarmi",e.name==="NotFoundError"?"Nessuno scanner scelto.":e.message)}
+  b.disabled=$("demoBtn").disabled=false;drawHist();if(run)render();
+}
+$("connect").onclick=()=>start(false);$("demoBtn").onclick=()=>start(true);
+async function readCodes(){
+  const box=$("codes");
+  try{const b=payload(await ask("03"),"43");if(!b)throw 0;codes=b.length?dtcs(b):[];
+    box.textContent="";const p=document.createElement("p");p.textContent=codes.length?"Errori memorizzati: "+codes.join(", "):"Nessun errore memorizzato.";box.append(p);
+    if(codes.length)log.push("ERRORI "+codes.join(" "));
+  }catch{codes=null;box.textContent="Lettura non riuscita. Riprova."}
+  armed=0;render()}
+$("read").onclick=readCodes;
+$("clear").onclick=async()=>{
+  if(!armed){armed=1;render();return}
+  armed=0;$("clear").disabled=true;
+  let ok=false;try{ok=payload(await ask("04"),"44")!==null}catch{}
+  if(ok){hist()[0].cleared=true;save();codes=null;$("codes").textContent="Errori cancellati. Se la spia torna, il problema è ancora presente."}
+  else $("codes").textContent="La centralina ha rifiutato. Motore spento, quadro acceso, e riprova.";
+  render()};
+$("report").onclick=()=>{const t=$("rep");t.hidden=false;t.value="FAP Ranger"+(demo?" DIMOSTRAZIONE":"")+"\nRisposte: "+JSON.stringify(seen)+"\n"+log.join("\n");t.focus();t.select()};
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&run)navigator.wakeLock?.request("screen").catch(()=>{})});
+setInterval(()=>{if(run||trk.state==="regen")render()},2000);
+drawHist();
+</script>
+</body>
+</html>
