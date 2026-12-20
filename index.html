@@ -41,12 +41,12 @@ textarea{width:100%;height:140px;margin-top:10px;background:var(--panel);color:v
 </style>
 </head>
 <body>
-<header><h1>FAP Ranger</h1><span id="link">Non collegato</span></header>
+<header><h1>FAP Ranger v4</h1><span id="link">Non collegato</span></header>
 <div id="demo" hidden>Dimostrazione: dati finti, non della tua auto</div>
 <main>
 <div id="status" data-s="none" role="status" aria-live="assertive"><div id="big">Collega lo scanner</div><div id="sub">Inserisci lo scanner e accendi il quadro.</div></div>
 <button id="connect" class="main">Collega</button>
-<div class="load"><div><span>Carico del filtro</span><span id="pct">–</span></div><div class="bar"><i id="fill"></i></div><p class="n" id="avg"></p></div>
+<div class="load"><div><span>Richiesta di rigenerazione</span><span id="pct">–</span></div><div class="bar"><i id="fill"></i></div><p class="n" id="avg"></p></div>
 <dl>
 <div><dt>Temperatura scarico</dt><dd id="temp">–</dd></div><div><dt>Liquido motore</dt><dd id="ect">–</dd></div>
 <div><dt>Giri motore</dt><dd id="rpm">–</dd></div><div><dt>Pressione filtro</dt><dd id="dp">–</dd></div>
@@ -60,8 +60,9 @@ textarea{width:100%;height:140px;margin-top:10px;background:var(--panel);color:v
 <section><h2>Ultime rigenerazioni</h2><div id="hist"></div></section>
 <section><h2>Verifica</h2>
 <button id="report">Mostra rapporto tecnico</button><textarea id="rep" readonly hidden aria-label="Rapporto tecnico"></textarea>
+<button id="sound">Prova il suono</button>
 <button id="demoBtn">Guarda una dimostrazione</button>
-<p class="n">Tieni lo schermo acceso e questa pagina aperta, altrimenti l'avviso non suona. Fissa il telefono e non usarlo mentre guidi.</p></section>
+<p class="n">Tieni lo schermo acceso, questa pagina aperta e la suoneria attiva, altrimenti l'avviso non suona. Fissa il telefono e non usarlo mentre guidi.</p></section>
 </main>
 <script>
 "use strict";
@@ -82,8 +83,9 @@ function payload(raw,head){
 const u16=(b,i)=>b[i]*256+b[i+1];
 const DEC={
   "8B":b=>b.length<7?null:{flag:b[0]&1?!!(b[1]&1):null,trig:b[0]&16?b[2]*100/255:null,avgT:b[0]&32?u16(b,3):null,avgD:b[0]&64?u16(b,5):null},
-  "7C":b=>temps(b),"78":b=>temps(b),
-  "7A":b=>{if(b.length<3||!(b[0]&1))return null;let v=u16(b,1);if(v>32767)v-=65536;return{dp:v/100}},
+  "7C":b=>temps(b,"f"),"78":b=>temps(b,"s"),"0D":b=>b.length<1?null:{kmh:b[0]},
+  // differenziale se c'e', altrimenti pressione all'ingresso (il Ranger da' solo questa)
+  "7A":b=>{if(b.length<5)return null;const p=b[0]&1?u16(b,1):b[0]&2?u16(b,3):null;return p==null?null:{dp:(p>32767?p-65536:p)/100}},
   "0C":b=>b.length<2?null:{rpm:u16(b,0)/4},
   "05":b=>b.length<1?null:{ect:b[0]-40},
   // codici Ford non ufficiali: solo stima a video, mai usati per dire "puoi spegnere"
@@ -92,35 +94,67 @@ const DEC={
 };
 DEC["F48B"]=DEC["8B"];
 const EXTRA=["057B","0579","F48B","F47A","F47C","042C","FD84","FD89","FD8A","03F5"];
-function temps(b){if(b.length<9)return null;const t=[];for(let i=0;i<4;i++)if(b[0]>>i&1)t.push(u16(b,1+i*2)/10-40);
-  const ok=t.filter(x=>x>-40&&x<1200);return ok.length?{temp:Math.max(...ok)}:null}
+function temps(b,kind){if(b.length<9)return null;const t=[];for(let i=0;i<4;i++){if(!(b[0]>>i&1))continue;const v=u16(b,1+i*2)/10-40;if(v>-40&&v<1200)t[i]=v}
+  const ok=t.filter(x=>x!=null);if(!ok.length)return null;
+  const down=(kind==="f"?t:t.slice(1)).filter(x=>x!=null);
+  return{temp:Math.max(...ok),up:kind==="s"?t[0]??null:null,down:down.length?Math.max(...down):null,[kind]:t.map(x=>Math.round(x))}}
 function dtcs(b){const o=[];for(let i=1;i+1<b.length&&o.length<b[0];i+=2){if(!b[i]&&!b[i+1])continue;
   o.push("PCBU"[b[i]>>6]+(b[i]>>4&3)+(b[i]&15).toString(16).toUpperCase()+b[i+1].toString(16).padStart(2,"0").toUpperCase())}return o}
 /* ---------- riconoscimento rigenerazione ---------- */
+const LOW=15; // 0% = appena rigenerato
 class Tracker{
-  constructor(){this.state="idle";this.on=0;this.offAt=null;this.run=null}
+  constructor(){this.state="idle";this.hit=null;this.offAt=null;this.zeroAt=null;this.peaks=[];this.run=null;this.seen=0}
+  // 2 = segno forte, 1 = probabile, 0 = no, null = nessun dato
+  level(s){
+    if(s.flag===true)return 2;
+    if(s.trig!=null){this.peaks.push([s.t,s.trig]);this.peaks=this.peaks.filter(p=>s.t-p[0]<6e5)}
+    const d=s.down??s.temp;
+    if(d==null)return s.flag===false?0:null;
+    const drop=s.trig!=null&&Math.max(...this.peaks.map(p=>p[1]))-s.trig>=1.5;
+    if(d>=500||drop&&d>=350)return 2;
+    if(d>=450||s.up!=null&&d>=420&&d>s.up+40)return 1;
+    return 0;
+  }
   feed(s){
-    const ecu=s.flag!=null;
-    // un campione senza il dato della centralina non puo' chiudere una rigenerazione vista dalla centralina
-    if(this.state==="regen"&&this.run.src==="ecu"&&!ecu&&s.rpm!==0)return null;
-    const hot=s.temp==null?null:this.state==="regen"?s.temp>=350:s.temp>=450;
-    const act=ecu?s.flag:hot;
+    const l=this.level(s);this.seen=s.t;
     if(this.state==="regen"){
-      if(s.trig!=null)this.run.trig=s.trig;
-      if(s.rpm===0)return this.end(s,"stopped");
-      if(act==null)return null;
-      if(act){this.offAt=null;return null}
+      const r=this.run;
+      if(s.trig!=null)r.trig=s.trig;
+      if(s.temp!=null)r.max=Math.max(r.max||0,s.temp);
+      if(s.flag===true)r.src="ecu";
+      if(l===2)r.sure=true;
+      if(s.rpm===0){this.zeroAt??=s.t;if(s.t-this.zeroAt>=2e4)return this.end(s.t);return null}
+      this.zeroAt=null;
+      if(l==null)return null;
+      const d=s.down??s.temp,hot=s.flag===true||d!=null&&d>=350;
+      if(hot&&!(r.src==="ecu"&&s.flag===false&&d!=null&&d<450)){this.offAt=null;return null}
       this.offAt??=s.t;
-      if(s.t-this.offAt<(ecu?15e3:60e3))return null;
-      if(!ecu||this.run.trig==null)return this.end(s,"ended");
-      return this.end(s,this.run.trig<=30&&(this.run.from==null||this.run.trig<this.run.from)?"done":"stopped");
+      return s.t-this.offAt>=(r.trig!=null&&r.trig<=LOW?15e3:9e4)?this.end(s.t):null;
     }
-    if(act&&s.rpm!==0){if(++this.on>=3){this.state="regen";this.on=0;this.offAt=null;this.run={t0:s.t,from:s.trig??null,trig:s.trig??null,src:ecu?"ecu":"temp"};return"start"}}
-    else if(act!=null)this.on=0;
+    if(l&&s.rpm!==0){
+      this.hit??={t:s.t,n:0};this.hit.n++;
+      if(this.hit.n>=3&&s.t-this.hit.t>=(s.flag===true?0:l===2?5e3:15e3)){
+        const from=this.peaks.length?Math.max(...this.peaks.map(p=>p[1])):null;
+        this.run={t0:this.hit.t,from,trig:s.trig??null,src:s.flag===true?"ecu":"temp",sure:l===2,max:s.temp??null};
+        this.state="regen";this.hit=this.offAt=this.zeroAt=null;return"start"}
+    }else if(l!=null)this.hit=null;
     return null;
   }
-  end(s,st){this.state=st;this.run.t1=s.t;this.run.result=st;return st}
+  // nessun dato da oltre 2 minuti: quadro spento o scanner staccato
+  silent(now){return this.state==="regen"&&now-this.seen>12e4?this.end(this.seen):null}
+  end(t){const r=this.run;this.state=r.trig==null?"ended":r.trig<=LOW?"done":"stopped";this.peaks=[];r.t1=t;r.result=this.state;return this.state}
 }
+/* ---------- registro del viaggio ---------- */
+const TK="fap-ranger-viaggio";let trip=[],tripAt=0,extra="";
+try{trip=JSON.parse(localStorage.getItem(TK))||[]}catch{}
+function record(s){
+  if(demo||s.t-tripAt<1e4)return;tripAt=s.t;
+  const n=v=>v==null?"":Math.round(v*10)/10;
+  trip.push([new Date(s.t).toLocaleString("it-IT",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit"}).replace(", "," "),n(s.trig),s.flag==null?"":+s.flag,(s.s||s.f||[]).join("/"),n(s.dp),n(s.ect),n(s.rpm),n(s.kmh),extra,trk.state].join(";"));
+  if(trip.length>1500)trip.splice(0,trip.length-1500);
+  if(trip.length%3===0)saveTrip();
+}
+const saveTrip=()=>{try{localStorage.setItem(TK,JSON.stringify(trip))}catch{}};
 /* ---------- collegamento ---------- */
 const SV=["fff0","ffe0","18f0","ffb0"].map(x=>"0000"+x+"-0000-1000-8000-00805f9b34fb").concat("e7810a71-73ae-499d-8c15-faa9aef0c3f2","49535343-fe7d-4ae5-8fa9-9fafd205e455");
 let link=null,log=[],chain=Promise.resolve();
@@ -182,15 +216,15 @@ function render(){
   const r=trk.run,min=r?Math.max(0,Math.round(((r.t1||Date.now())-r.t0)/6e4)):0,stale=run&&Date.now()-good>15e3,f=(v,u,d=0)=>v==null||stale?"–":v.toFixed(d).replace(".",",")+u;
   if(!run){if(trk.state==="regen")show("lost","Collegamento perso","Stava rigenerando e ora non so se ha finito. Se puoi, non spegnere: ricollega lo scanner.")}
   else if(stale)show("lost","Nessun dato","La centralina non risponde da più di 15 secondi."+(trk.state==="regen"?" Stava rigenerando: se puoi, non spegnere.":" Controlla che il quadro sia acceso."));
-  else if(trk.state==="regen")show("regen",r.src==="ecu"?"Non spegnere":"Forse sta rigenerando",(r.src==="ecu"?"Rigenerazione in corso":"Lo scarico è molto caldo, ma la centralina non conferma")+" da "+min+" min.");
-  else if(trk.state==="done")show("done","Finita: puoi spegnere","Carico del filtro ora: "+Math.round(r.trig)+"%.");
-  else if(trk.state==="stopped")show("stopped","Non completata",r.trig==null?"La rigenerazione si è interrotta.":"Si è fermata con il filtro al "+Math.round(r.trig)+"%. Di solito riprova nei prossimi viaggi.");
-  else if(trk.state==="ended")show("ended","Sembra finita","Non ho dati sufficienti per confermare che il filtro sia pulito.");
+  else if(trk.state==="regen")show("regen",r.sure?"Non spegnere":"Forse sta rigenerando",(r.sure?"Rigenerazione in corso da ":"Lo scarico è molto caldo da ")+min+" min."+(r.from!=null&&r.trig!=null?" Richiesta: da "+Math.round(r.from)+"% a "+Math.round(r.trig)+"%.":"")+(r.src==="ecu"?"":" Riconosciuta da temperatura e richiesta."));
+  else if(trk.state==="done")show("done","Finita: puoi spegnere","Richiesta di rigenerazione ora: "+Math.round(r.trig)+"%.");
+  else if(trk.state==="stopped")show("stopped","Non completata",r.trig==null?"La rigenerazione si è interrotta.":"Richiesta ancora alta: "+Math.round(r.trig)+"%. Di solito riprova nei prossimi viaggi.");
+  else if(trk.state==="ended")show("ended","Sembra finita","Non ho dati sufficienti per confermare che sia completa.");
   else if(cur.flag==null&&cur.temp==null)show("none","Stato non disponibile","La centralina non dice se sta rigenerando. Apri il rapporto tecnico e mandamelo.");
-  else if(cur.flag==null)show("none","Nessun segnale di rigenerazione","La centralina non dà lo stato diretto: uso solo la temperatura, quindi è una stima.");
+  else if(cur.trig>=80)show("none","Oggi allunga il giro","La centralina chiede una rigenerazione. Ti avviso appena parte.");
   else show("none","Non sta rigenerando","Ti avviso appena parte.");
   const load=cur.trig??cur.est;$("pct").textContent=(cur.trig==null&&load!=null&&!stale?"circa ":"")+f(load,"%");$("fill").style.width=(stale||load==null?0:Math.min(100,load))+"%";
-  $("avg").textContent=cur.trig==null&&cur.est!=null?"Stima da un codice Ford non ufficiale: da confrontare con FORScan.":cur.avgD?"In media rigenera ogni "+cur.avgD+" km.":"";
+  $("avg").textContent=cur.trig==null&&cur.est!=null?"Stima da un codice Ford non ufficiale: da confrontare con FORScan.":cur.avgD?"100% = vuole rigenerare, 0% = appena fatta. In media ogni "+cur.avgD+" km.":"";
   $("temp").textContent=f(cur.temp," °C");$("ect").textContent=f(cur.ect," °C");$("rpm").textContent=f(cur.rpm,"");$("dp").textContent=f(cur.dp," kPa",1);
   const last=hist()[0],ok=last&&!last.cleared&&(last.result==="done"||last.result==="ended"&&last.src==="ecu");
   $("read").disabled=!run;
@@ -200,22 +234,28 @@ function render(){
   $("why").textContent=!run?"Collega lo scanner per leggere gli errori.":!ok?"Si sblocca dopo che l'app ha visto finire una rigenerazione.":cur.rpm!==0?"Spegni il motore e riaccendi solo il quadro.":!codes?"Prima leggi gli errori.":!codes.length?"Nessun errore da cancellare.":"Verranno cancellati tutti gli errori del motore elencati sopra. Se il guasto c'è ancora, la spia tornerà.";
 }
 function drawHist(){const h=$("hist");h.textContent="";if(!hist().length){const p=document.createElement("p");p.className="n";p.textContent="Ancora nessuna registrata.";h.append(p);return}
-  const u=document.createElement("ul");for(const x of hist().slice(0,10)){const l=document.createElement("li");l.textContent=new Date(x.t0).toLocaleString("it-IT",{dateStyle:"short",timeStyle:"short"})+": "+NAME[x.result]+", "+Math.round((x.t1-x.t0)/6e4)+" min"+(x.trig!=null?", filtro al "+Math.round(x.trig)+"%":"");u.append(l)}h.append(u)}
+  const u=document.createElement("ul");for(const x of hist().slice(0,10)){const l=document.createElement("li");l.textContent=new Date(x.t0).toLocaleString("it-IT",{dateStyle:"short",timeStyle:"short"})+": "+NAME[x.result]+", "+Math.round((x.t1-x.t0)/6e4)+" min"+(x.trig!=null?", richiesta: "+Math.round(x.trig)+"%":"");u.append(l)}h.append(u)}
+let stopAt=null,warned=false;
+function event(ev){if(ev==="start")beep(3);else if(ev){hist().unshift({...trk.run});hist().splice(30);save();drawHist();saveTrip();beep(ev==="done"?6:4);codes=null}}
 async function cycle(me){
   let n=0,fails=0;
   while(run&&link===me){
     const s={t:Date.now()};
-    for(const p of ["8B","F48B","7C","78","0C","05","7A","057B","0579"]){
+    for(const p of ["8B","F48B","7C","78","0C","0D","05","7A","057B","0579"]){
       if(!run||link!==me)return;
-      if(p==="78"&&s.temp!=null||p==="F48B"&&(s.flag!=null||s.trig!=null)||p==="057B"&&s.trig!=null||p==="0579"&&(s.trig!=null||s.est!=null))continue;
+      if(p==="F48B"&&(s.flag!=null||s.trig!=null)||p==="057B"&&s.trig!=null||p==="0579"&&(s.trig!=null||s.est!=null))continue;
       if(n%20&&seen[p]===false)continue;
       try{const b=payload(await ask((p.length>2?"22":"01")+p),(p.length>2?"62":"41")+p),d=b&&DEC[p](b);if(d){for(const k in d)if(d[k]!=null)s[k]=d[k];seen[p]=true;good=Date.now();fails=0}else if(seen[p]===undefined)seen[p]=false}
       catch(e){if(++fails>4){drop(me);return}}
     }
     if(!run||link!==me)return;
-    cur=s;s.t=Date.now();
-    const ev=trk.feed(s);
-    if(ev==="start")beep(3);else if(ev){hist().unshift({...trk.run});hist().splice(30);save();drawHist();beep(ev==="done"?6:4);codes=null}
+    if(!demo&&n%40===0){const x=[];for(const c of ["0579","057B"])try{const b=payload(await ask("22"+c),"62"+c);x.push(b?u16(b,0):"")}catch{x.push("")}extra=x.join("/")}
+    if(!run||link!==me)return;
+    s.t=Date.now();cur=s;
+    if(s.flag!=null||s.trig!=null||s.temp!=null||s.rpm!=null)event(trk.feed(s));
+    record(s);
+    // fermo durante una rigenerazione: promemoria, una volta per sosta
+    if(trk.state==="regen"&&s.kmh===0&&s.rpm>0){stopAt??=s.t;if(!warned&&s.t-stopAt>1e4){warned=true;beep(3)}}else{stopAt=null;warned=false}
     render();n++;await new Promise(r=>setTimeout(r,700));
   }
 }
@@ -247,8 +287,11 @@ $("connect").onclick=()=>start(false);$("demoBtn").onclick=()=>start(true);
 async function readCodes(){
   const box=$("codes");
   try{const b=payload(await ask("03"),"43");if(!b)throw 0;codes=b.length?dtcs(b):[];
-    box.textContent="";const p=document.createElement("p");p.textContent=codes.length?"Errori memorizzati: "+codes.join(", "):"Nessun errore memorizzato.";box.append(p);
-    if(codes.length)log.push("ERRORI "+codes.join(" "));
+    // sola lettura: cifre finali (tipo e stato) degli errori confermati
+    let full={};if(codes.length)try{const u=payload(await ask("190208"),"5902");if(u)for(let i=1;i+3<u.length;i+=4){const c=dtcs([1,u[i],u[i+1]])[0];if(c)full[c]=c+":"+[u[i+2],u[i+3]].map(v=>v.toString(16).padStart(2,"0").toUpperCase()).join("-")}}catch{}
+    const label=codes.map(c=>full[c]||c);
+    box.textContent="";const p=document.createElement("p");p.textContent=codes.length?"Errori memorizzati: "+label.join(", "):"Nessun errore memorizzato.";box.append(p);
+    if(codes.length)log.push("ERRORI "+label.join(" "));
   }catch{codes=null;box.textContent="Lettura non riuscita. Riprova."}
   armed=0;render()}
 $("read").onclick=readCodes;
@@ -259,9 +302,11 @@ $("clear").onclick=async()=>{
   if(ok){hist()[0].cleared=true;save();codes=null;$("codes").textContent="Errori cancellati. Se la spia torna, il problema è ancora presente."}
   else $("codes").textContent="La centralina ha rifiutato. Motore spento, quadro acceso, e riprova.";
   render()};
-$("report").onclick=()=>{const t=$("rep");t.hidden=false;t.value="FAP Ranger"+(demo?" DIMOSTRAZIONE":"")+"\nRisposte: "+JSON.stringify(seen)+"\n"+log.join("\n");t.focus();t.select()};
+$("report").onclick=()=>{const t=$("rep");t.hidden=false;t.value="FAP Ranger v4"+(demo?" DIMOSTRAZIONE":"")+"\nRisposte: "+JSON.stringify(seen)+"\nViaggio (ora;richiesta%;stato centralina;temperature scarico;pressione;acqua;giri;km/h;codici 0579/057B;app)\n"+(demo?"":trip.slice(-400).join("\n"))+"\n\nUltime risposte\n"+log.slice(0,30).concat("...",log.slice(-25)).join("\n");t.focus();t.select()};
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&run)navigator.wakeLock?.request("screen").catch(()=>{})});
-setInterval(()=>{if(run||trk.state==="regen")render()},2000);
+setInterval(()=>{event(trk.silent(Date.now()));if(run||trk.state==="regen")render()},2000);
+addEventListener("pagehide",saveTrip);
+$("sound").onclick=()=>{try{ac=ac||new(window.AudioContext||window.webkitAudioContext)();ac.resume()}catch{}beep(3)};
 drawHist();
 </script>
 </body>
