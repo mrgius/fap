@@ -17,6 +17,7 @@ h1{font-size:18px}h2{font-size:17px;margin-bottom:8px}
 #status[data-s=done]{--state:#1f8a54}
 #status[data-s=stopped]{--state:#b93a32}
 #status[data-s=ended]{--state:#d9c04a;--on:#1d1900}
+#status[data-s=warm]{--state:#7cc4ff;--on:#06202f}
 #status[data-s=lost]{--state:#b93a32}
 #big{font-size:34px;line-height:1.1;font-weight:750;text-wrap:balance}
 #sub{margin-top:10px}
@@ -41,7 +42,7 @@ textarea{width:100%;height:140px;margin-top:10px;background:var(--panel);color:v
 </style>
 </head>
 <body>
-<header><h1>FAP Ranger v5</h1><span id="link">Non collegato</span></header>
+<header><h1>FAP Ranger v6</h1><span id="link">Non collegato</span></header>
 <div id="demo" hidden>Dimostrazione: dati finti, non della tua auto</div>
 <main>
 <div id="status" data-s="none" role="status" aria-live="assertive"><div id="big">Collega lo scanner</div><div id="sub">Inserisci lo scanner e accendi il quadro.</div></div>
@@ -117,6 +118,8 @@ class Tracker{
   }
   feed(s){
     const l=this.level(s);this.seen=s.t;
+    // l'esito resta a video 10 minuti, poi si torna a sorvegliare
+    if(this.state!=="idle"&&this.state!=="regen"&&s.t-this.run.t1>6e5)this.state="idle";
     if(this.state==="regen"){
       const r=this.run;
       if(s.trig!=null)r.trig=s.trig;
@@ -143,6 +146,27 @@ class Tracker{
   // nessun dato da oltre 2 minuti: quadro spento o scanner staccato
   silent(now){return this.state==="regen"&&now-this.seen>12e4?this.end(this.seen):null}
   end(t){const r=this.run;this.state=r.trig==null?"ended":r.trig<=LOW?"done":"stopped";this.peaks=[];r.t1=t;r.result=this.state;return this.state}
+}
+/* ---------- conviene allungare? ---------- */
+class Advisor{
+  constructor(){this.reset()}
+  reset(){this.state="";this.hot=0;this.fast=0;this.move=0;this.t=null}
+  feed(s,regen){
+    if(this.t!=null&&s.t-this.t>18e5)this.reset();          // piu' di 30 minuti senza dati: nuovo viaggio
+    const dt=this.t==null?0:Math.min(1e4,s.t-this.t);this.t=s.t;
+    if(regen){this.reset();this.t=s.t;this.state="regen";return null}
+    if(s.trig==null||s.ect==null||!(s.rpm>0))return null;
+    if(s.trig<79.5){this.state="";this.hot=this.fast=0;return null}
+    if(this.state==="regen")return null;                     // gia' provata in questo viaggio
+    const warm=s.ect>=75;
+    this.hot=warm?this.hot+dt:0;
+    if(s.kmh>=30&&!warm)this.move+=dt;
+    if(warm&&s.kmh>=60)this.fast+=dt;
+    if(this.state!=="giveup"&&this.fast>=9e5)return this.state="giveup";
+    if(this.state!=="warm"&&this.state!=="giveup"&&this.hot>=3e4)return this.state="warm";
+    if(!this.state&&this.move>=12e5)return this.state="cold";
+    return null;
+  }
 }
 /* ---------- registro del viaggio ---------- */
 const TK="fap-ranger-viaggio";let trip=[],tripAt=0,extra="";
@@ -215,7 +239,9 @@ function unlock(){try{ac=ac||new(window.AudioContext||window.webkitAudioContext)
   if(!unlock.v)try{const u=new SpeechSynthesisUtterance(" ");u.volume=0;speechSynthesis.speak(u);unlock.v=true}catch{}}
 addEventListener("pointerdown",unlock);
 const say=t=>setTimeout(()=>{try{const u=new SpeechSynthesisUtterance(t);u.lang="it-IT";speechSynthesis.cancel();speechSynthesis.speak(u)}catch{}},1500);
-const SAY={start:"Rigenerazione in corso. Non spegnere il motore.",done:"Rigenerazione finita. Puoi spegnere.",stopped:"Rigenerazione non completata.",ended:"La rigenerazione sembra finita. Controlla l'app."};
+const SAY={start:"Rigenerazione in corso. Non spegnere il motore.",done:"Rigenerazione finita. Puoi spegnere.",stopped:"Rigenerazione non completata.",ended:"La rigenerazione sembra finita. Controlla l'app.",
+  warm:"Motore caldo. Se hai venti minuti, oggi conviene allungare il giro.",giveup:"Oggi la rigenerazione non parte. Puoi tornare a casa."};
+const adv=new Advisor();
 function beep(n){try{for(let i=0;i<n;i++){const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=n>3?990:660;g.gain.value=.35;o.connect(g).connect(ac.destination);o.start(ac.currentTime+i*.35);o.stop(ac.currentTime+i*.35+.2)}}catch{}}
 function show(s,b,t){const e=$("status");if(e.dataset.s!==s)e.dataset.s=s;if($("big").textContent!==b)$("big").textContent=b;if($("sub").textContent!==t)$("sub").textContent=t}
 function render(){
@@ -227,7 +253,10 @@ function render(){
   else if(trk.state==="stopped")show("stopped","Non completata",r.trig==null?"La rigenerazione si è interrotta.":"Richiesta ancora alta: "+Math.round(r.trig)+"%. Di solito riprova nei prossimi viaggi.");
   else if(trk.state==="ended")show("ended","Sembra finita","Non ho dati sufficienti per confermare che sia completa.");
   else if(cur.flag==null&&cur.temp==null)show("none","Stato non disponibile","La centralina non dice se sta rigenerando. Apri il rapporto tecnico e mandamelo.");
-  else if(cur.trig>=80)show("none","Oggi allunga il giro","La centralina chiede una rigenerazione. Ti avviso appena parte.");
+  else if(cur.trig>=79.5&&adv.state==="giveup"&&!demo)show("none","Oggi non parte","Hai già fatto 15 minuti di strada veloce a motore caldo. Torna pure a casa e riprova un altro giorno.");
+  else if(cur.trig>=79.5&&adv.state==="warm"&&!demo)show("warm","Motore caldo: conviene allungare","Fai 15-20 minuti di strada scorrevole. Ti avviso se parte.");
+  else if(cur.trig>=79.5&&adv.state==="cold"&&!demo)show("none","Il motore resta freddo","Dopo 20 minuti di strada è a "+Math.round(cur.ect)+" °C. Se succede spesso, fai controllare il termostato.");
+  else if(cur.trig>=79.5)show("none","Oggi allunga il giro","La centralina chiede una rigenerazione."+(cur.ect!=null&&cur.ect<75?" Il motore è ancora freddo: ti avviso quando conviene.":" Ti avviso appena parte."));
   else show("none","Non sta rigenerando","Ti avviso appena parte.");
   const load=cur.trig??cur.est;$("pct").textContent=(cur.trig==null&&load!=null&&!stale?"circa ":"")+f(load,"%");$("fill").style.width=(stale||load==null?0:Math.min(100,load))+"%";
   $("avg").textContent=cur.trig==null&&cur.est!=null?"Stima da un codice Ford non ufficiale: da confrontare con FORScan.":cur.avgD?"100% = vuole rigenerare, 0% = appena fatta. In media ogni "+cur.avgD+" km.":"";
@@ -259,6 +288,7 @@ async function cycle(me){
     if(!run||link!==me)return;
     s.t=Date.now();cur=s;
     if(s.flag!=null||s.trig!=null||s.temp!=null||s.rpm!=null)event(trk.feed(s));
+    if(!demo){const a=adv.feed(s,trk.state==="regen");if(a==="warm"||a==="giveup"){beep(a==="warm"?2:1);say(SAY[a])}}
     record(s);
     // fermo durante una rigenerazione: promemoria, una volta per sosta
     if(trk.state==="regen"&&s.kmh===0&&s.rpm>0){stopAt??=s.t;if(!warned&&s.t-stopAt>1e4){warned=true;beep(3);say("Sta ancora rigenerando. Non spegnere.")}}else{stopAt=null;warned=false}
@@ -319,7 +349,7 @@ $("clear").onclick=async()=>{
   if(ok){hist()[0].cleared=true;save();codes=null;$("codes").textContent="Errori cancellati. Se la spia torna, il problema è ancora presente."}
   else $("codes").textContent="La centralina ha rifiutato. Motore spento, quadro acceso, e riprova.";
   render()};
-$("report").onclick=()=>{const t=$("rep");t.hidden=false;t.value="FAP Ranger v5"+(demo?" DIMOSTRAZIONE":"")+"\nRisposte: "+JSON.stringify(seen)+"\nViaggio (ora;richiesta%;stato centralina;temperature scarico;pressione;acqua;giri;km/h;codici 0579/057B;app)\n"+(demo?"":trip.slice(-400).join("\n"))+"\n\nUltime risposte\n"+log.slice(0,30).concat("...",log.slice(-25)).join("\n");t.focus();t.select()};
+$("report").onclick=()=>{const t=$("rep");t.hidden=false;t.value="FAP Ranger v6"+(demo?" DIMOSTRAZIONE":"")+"\nRisposte: "+JSON.stringify(seen)+"\nViaggio (ora;richiesta%;stato centralina;temperature scarico;pressione;acqua;giri;km/h;codici 0579/057B;app)\n"+(demo?"":trip.slice(-400).join("\n"))+"\n\nUltime risposte\n"+log.slice(0,30).concat("...",log.slice(-25)).join("\n");t.focus();t.select()};
 document.addEventListener("visibilitychange",()=>{if(document.hidden)return;if(run)navigator.wakeLock?.request("screen").catch(()=>{});else again(300)});
 // dove il browser ricorda lo scanner (Android, forse Bluefy) parte senza toccare nulla
 (async()=>{try{const ds=await navigator.bluetooth?.getDevices?.();const n=localStorage.getItem("fap-ranger-scanner");const x=ds&&ds.find(v=>v.id===n);if(x&&!run&&!gen){last=x;waiting();start(false,x)}}catch{}})();
