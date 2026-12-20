@@ -41,7 +41,7 @@ textarea{width:100%;height:140px;margin-top:10px;background:var(--panel);color:v
 </style>
 </head>
 <body>
-<header><h1>FAP Ranger v4</h1><span id="link">Non collegato</span></header>
+<header><h1>FAP Ranger v5</h1><span id="link">Non collegato</span></header>
 <div id="demo" hidden>Dimostrazione: dati finti, non della tua auto</div>
 <main>
 <div id="status" data-s="none" role="status" aria-live="assertive"><div id="big">Collega lo scanner</div><div id="sub">Inserisci lo scanner e accendi il quadro.</div></div>
@@ -161,10 +161,11 @@ let link=null,log=[],chain=Promise.resolve();
 const note=(c,r)=>{log.push(new Date().toLocaleTimeString("it-IT")+" "+c+" > "+r.replace(/[\r\n]+/g," | ").trim());if(log.length>400)log.splice(60,log.length-400)};
 class Ble{
   constructor(){this.buf="";this.wait=null}
-  async open(lost){
-    this.dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:SV});
-    this.dev.addEventListener("gattserverdisconnected",()=>{this.fail("scollegato");lost(this)});
-    const g=await this.dev.gatt.connect();
+  async open(lost,dev){
+    this.dev=dev||await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:SV});
+    this.off=()=>{this.fail("scollegato");lost(this)};
+    this.dev.addEventListener("gattserverdisconnected",this.off);
+    const g=await Promise.race([this.dev.gatt.connect(),new Promise((_,no)=>setTimeout(()=>no(new Error("Lo scanner non risponde. Controlla che sia inserito.")),15e3))]);
     for(const id of SV){
       let cs;try{cs=await(await g.getPrimaryService(id)).getCharacteristics()}catch{continue}
       const ns=cs.filter(c=>c.properties.notify||c.properties.indicate),ws=cs.filter(c=>c.properties.write||c.properties.writeWithoutResponse);
@@ -183,7 +184,7 @@ class Ble{
   send(c,ms=6000){return new Promise((ok,no)=>{this.buf="";this.wait={ok,no,k:setTimeout(()=>this.fail("nessuna risposta"),ms)};
     const d=new TextEncoder().encode(c+"\r");
     (this.w.properties.write?(this.w.writeValueWithResponse?this.w.writeValueWithResponse(d):this.w.writeValue(d)):(this.w.writeValueWithoutResponse?this.w.writeValueWithoutResponse(d):this.w.writeValue(d))).catch(e=>this.fail(e.message))})}
-  close(){try{this.dev.gatt.disconnect()}catch{}}
+  close(){try{this.dev.removeEventListener("gattserverdisconnected",this.off);this.dev.gatt.disconnect()}catch{}}
 }
 class Demo{
   async open(){this.t0=Date.now()}
@@ -210,6 +211,11 @@ const hist=()=>demo?demoHist:mem;let demoHist=[];
 const save=()=>{if(!demo)try{localStorage.setItem(KEY,JSON.stringify(mem))}catch{}};
 const NAME={done:"Completata",stopped:"Interrotta o incompleta",ended:"Finita, esito da verificare"};
 let ac;
+function unlock(){try{ac=ac||new(window.AudioContext||window.webkitAudioContext)();ac.resume()}catch{}
+  if(!unlock.v)try{const u=new SpeechSynthesisUtterance(" ");u.volume=0;speechSynthesis.speak(u);unlock.v=true}catch{}}
+addEventListener("pointerdown",unlock);
+const say=t=>setTimeout(()=>{try{const u=new SpeechSynthesisUtterance(t);u.lang="it-IT";speechSynthesis.cancel();speechSynthesis.speak(u)}catch{}},1500);
+const SAY={start:"Rigenerazione in corso. Non spegnere il motore.",done:"Rigenerazione finita. Puoi spegnere.",stopped:"Rigenerazione non completata.",ended:"La rigenerazione sembra finita. Controlla l'app."};
 function beep(n){try{for(let i=0;i<n;i++){const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=n>3?990:660;g.gain.value=.35;o.connect(g).connect(ac.destination);o.start(ac.currentTime+i*.35);o.stop(ac.currentTime+i*.35+.2)}}catch{}}
 function show(s,b,t){const e=$("status");if(e.dataset.s!==s)e.dataset.s=s;if($("big").textContent!==b)$("big").textContent=b;if($("sub").textContent!==t)$("sub").textContent=t}
 function render(){
@@ -236,7 +242,7 @@ function render(){
 function drawHist(){const h=$("hist");h.textContent="";if(!hist().length){const p=document.createElement("p");p.className="n";p.textContent="Ancora nessuna registrata.";h.append(p);return}
   const u=document.createElement("ul");for(const x of hist().slice(0,10)){const l=document.createElement("li");l.textContent=new Date(x.t0).toLocaleString("it-IT",{dateStyle:"short",timeStyle:"short"})+": "+NAME[x.result]+", "+Math.round((x.t1-x.t0)/6e4)+" min"+(x.trig!=null?", richiesta: "+Math.round(x.trig)+"%":"");u.append(l)}h.append(u)}
 let stopAt=null,warned=false;
-function event(ev){if(ev==="start")beep(3);else if(ev){hist().unshift({...trk.run});hist().splice(30);save();drawHist();saveTrip();beep(ev==="done"?6:4);codes=null}}
+function event(ev){if(ev)say(SAY[ev]);if(ev==="start")beep(3);else if(ev){hist().unshift({...trk.run});hist().splice(30);save();drawHist();saveTrip();beep(ev==="done"?6:4);codes=null}}
 async function cycle(me){
   let n=0,fails=0;
   while(run&&link===me){
@@ -255,32 +261,43 @@ async function cycle(me){
     if(s.flag!=null||s.trig!=null||s.temp!=null||s.rpm!=null)event(trk.feed(s));
     record(s);
     // fermo durante una rigenerazione: promemoria, una volta per sosta
-    if(trk.state==="regen"&&s.kmh===0&&s.rpm>0){stopAt??=s.t;if(!warned&&s.t-stopAt>1e4){warned=true;beep(3)}}else{stopAt=null;warned=false}
+    if(trk.state==="regen"&&s.kmh===0&&s.rpm>0){stopAt??=s.t;if(!warned&&s.t-stopAt>1e4){warned=true;beep(3);say("Sta ancora rigenerando. Non spegnere.")}}else{stopAt=null;warned=false}
     render();n++;await new Promise(r=>setTimeout(r,700));
   }
 }
-function drop(me){if(link!==me)return;run=false;link=null;try{me.close()}catch{}cur={};codes=null;$("link").textContent="Non collegato";$("connect").hidden=false;if(trk.state==="regen")beep(4);else show("none","Scanner scollegato","Premi Collega per riprovare.");render()}
-async function start(d){
-  const b=$("connect");b.disabled=$("demoBtn").disabled=true;
-  try{ac=ac||new(window.AudioContext||window.webkitAudioContext)();ac.resume()}catch{}
+function drop(me){if(link!==me)return;run=false;link=null;try{me.close()}catch{}cur={};codes=null;$("link").textContent="Non collegato";$("connect").hidden=false;if(trk.state==="regen"){beep(4);say("Scanner scollegato. Stava rigenerando, se puoi non spegnere.")}else waiting();render();again(3e3)}
+// lo stesso scanner si ricollega da solo finche' la pagina resta aperta
+let last=null,gen=0,timer=0;
+const waiting=()=>show("none","Aspetto lo scanner","Mi ricollego da solo appena risponde. Tieni aperta questa pagina.");
+function again(ms){clearTimeout(timer);if(last&&!demo)timer=setTimeout(()=>{if(!run&&!document.hidden)start(false,last)},ms)}
+async function start(d,dev){
+  const my=++gen,auto=!!dev,b=$("connect");clearTimeout(timer);
+  if(!auto){b.disabled=$("demoBtn").disabled=true;unlock()}
   if(link){const o=link;run=false;link=null;try{o.close()}catch{}}
   if(d!==demo||d){trk=new Tracker();demoHist=[]}
   demo=d;$("demo").hidden=!d;seen={};cur={};codes=null;chain=Promise.resolve();
-  const l=d?new Demo():new Ble();
+  const l=d?new Demo():new Ble(),old=()=>{if(my!==gen)throw new Error("superato")};
   try{
     if(!d&&!navigator.bluetooth)throw new Error("Questo browser non può usare il Bluetooth. Su iPhone apri la pagina con l'app Bluefy, su Android con Chrome.");
-    show("none","Mi collego…","Scegli lo scanner dalla lista.");
-    await l.open(drop);link=l;
-    for(const c of ["ATZ","ATE0","ATL0","ATS0","ATH0","ATAT1","ATSP6"])await ask(c);
+    if(!auto)show("none","Mi collego…",d?"":"Scegli lo scanner dalla lista.");
+    await l.open(drop,dev);old();link=l;if(!d){last=l.dev;try{localStorage.setItem("fap-ranger-scanner",last.id)}catch{}}
+    for(const c of ["ATZ","ATE0","ATL0","ATS0","ATH0","ATAT1","ATSP6"]){await ask(c);old()}
     let r=await ask("0100");
-    if(!/41\s*00/.test(r)&&!d){await ask("ATSP0");r=await ask("0100");if(!/41\s*00/.test(r))throw new Error("Lo scanner c'è, ma l'auto non risponde. Accendi il quadro e riprova.")}
+    if(!/41\s*00/.test(r)&&!d){await ask("ATSP0");r=await ask("0100");if(!/41\s*00/.test(r))throw new Error("Lo scanner c'è, ma l'auto non risponde. Accendi il quadro.")}
     await ask("ATSH7E0");
-    if(link!==l)throw new Error("Lo scanner si è scollegato. Riprova.");
-    if(!d){show("none","Leggo la centralina…","Pochi secondi.");for(const x of EXTRA)await ask("22"+x).catch(()=>{});if(link!==l)throw new Error("Lo scanner si è scollegato. Riprova.")}
+    if(!d&&!auto){show("none","Leggo la centralina…","Pochi secondi.");for(const x of EXTRA)await ask("22"+x).catch(()=>{})}
+    old();if(link!==l)throw new Error("Lo scanner si è scollegato. Riprova.");
     run=true;good=Date.now();$("link").textContent=d?"Dimostrazione":"Collegato";b.hidden=true;
+    if(auto)beep(1);
     try{await navigator.wakeLock?.request("screen")}catch{}
     cycle(l);
-  }catch(e){if(link===l)link=null;l.close();run=false;$("link").textContent="Non collegato";b.hidden=false;show("none","Non riesco a collegarmi",e.name==="NotFoundError"?"Nessuno scanner scelto.":e.message)}
+  }catch(e){
+    if(my!==gen)return;
+    if(link===l)link=null;l.close();run=false;$("link").textContent="Non collegato";b.hidden=false;
+    if(auto||last&&e.name!=="NotFoundError"&&!d){if(trk.state!=="regen")auto?waiting():show("none","Non riesco a collegarmi",e.message+" Riprovo da solo.");again(8e3)}
+    else show("none","Non riesco a collegarmi",e.name==="NotFoundError"?"Nessuno scanner scelto.":e.message);
+  }
+  if(my!==gen)return;
   b.disabled=$("demoBtn").disabled=false;drawHist();if(run)render();
 }
 $("connect").onclick=()=>start(false);$("demoBtn").onclick=()=>start(true);
@@ -302,11 +319,13 @@ $("clear").onclick=async()=>{
   if(ok){hist()[0].cleared=true;save();codes=null;$("codes").textContent="Errori cancellati. Se la spia torna, il problema è ancora presente."}
   else $("codes").textContent="La centralina ha rifiutato. Motore spento, quadro acceso, e riprova.";
   render()};
-$("report").onclick=()=>{const t=$("rep");t.hidden=false;t.value="FAP Ranger v4"+(demo?" DIMOSTRAZIONE":"")+"\nRisposte: "+JSON.stringify(seen)+"\nViaggio (ora;richiesta%;stato centralina;temperature scarico;pressione;acqua;giri;km/h;codici 0579/057B;app)\n"+(demo?"":trip.slice(-400).join("\n"))+"\n\nUltime risposte\n"+log.slice(0,30).concat("...",log.slice(-25)).join("\n");t.focus();t.select()};
-document.addEventListener("visibilitychange",()=>{if(!document.hidden&&run)navigator.wakeLock?.request("screen").catch(()=>{})});
+$("report").onclick=()=>{const t=$("rep");t.hidden=false;t.value="FAP Ranger v5"+(demo?" DIMOSTRAZIONE":"")+"\nRisposte: "+JSON.stringify(seen)+"\nViaggio (ora;richiesta%;stato centralina;temperature scarico;pressione;acqua;giri;km/h;codici 0579/057B;app)\n"+(demo?"":trip.slice(-400).join("\n"))+"\n\nUltime risposte\n"+log.slice(0,30).concat("...",log.slice(-25)).join("\n");t.focus();t.select()};
+document.addEventListener("visibilitychange",()=>{if(document.hidden)return;if(run)navigator.wakeLock?.request("screen").catch(()=>{});else again(300)});
+// dove il browser ricorda lo scanner (Android, forse Bluefy) parte senza toccare nulla
+(async()=>{try{const ds=await navigator.bluetooth?.getDevices?.();const n=localStorage.getItem("fap-ranger-scanner");const x=ds&&ds.find(v=>v.id===n);if(x&&!run&&!gen){last=x;waiting();start(false,x)}}catch{}})();
 setInterval(()=>{event(trk.silent(Date.now()));if(run||trk.state==="regen")render()},2000);
 addEventListener("pagehide",saveTrip);
-$("sound").onclick=()=>{try{ac=ac||new(window.AudioContext||window.webkitAudioContext)();ac.resume()}catch{}beep(3)};
+$("sound").onclick=()=>{unlock();beep(3);say("Prova. L'avviso funziona.")};
 drawHist();
 </script>
 </body>
